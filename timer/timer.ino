@@ -117,8 +117,14 @@ unsigned long lastSerialReceivedMillis = 0;
 unsigned long machineOnlineMillis = 0;
 int pumpInValue = 0;
 
+// Cached Complete Telemetry Values (Prevents mid-frame race condition)
 int currentHxTemp = 0;
 int currentSteamTemp = 0;
+int currentTargetSteamTemp = 0;
+bool currentHeating = false;
+bool currentBoost = false;
+char currentMode = '-';
+String lastValidFrame = "";
 
 const byte numChars = 32;
 char receivedChars[numChars];
@@ -504,20 +510,6 @@ void handleRoot() {
 }
 
 void handleStatus() {
-  String raw = String(receivedChars);
-  int steam = 0, targetSteam = 0, hx = 0;
-  bool heating = false, boost = false;
-  char mode = '-';
-
-  if (machineOnline && raw.length() >= 24) {
-    mode = raw.charAt(0);
-    steam = raw.substring(6, 9).toInt();
-    targetSteam = raw.substring(10, 13).toInt();
-    hx = raw.substring(14, 17).toInt();
-    boost = (raw.substring(18, 22) != "0000");
-    heating = (raw.charAt(23) == '1');
-  }
-
   String shotsJson = "[";
   for (int i = 0; i < shotHistoryCount; i++) {
     if (i > 0) shotsJson += ",";
@@ -531,19 +523,19 @@ void handleStatus() {
 
   String json = "{";
   json += "\"online\":" + String(machineOnline ? "true" : "false") + ",";
-  json += "\"hx\":" + String(hx) + ",";
-  json += "\"steam\":" + String(steam) + ",";
-  json += "\"targetSteam\":" + String(targetSteam) + ",";
+  json += "\"hx\":" + String(currentHxTemp) + ",";
+  json += "\"steam\":" + String(currentSteamTemp) + ",";
+  json += "\"targetSteam\":" + String(currentTargetSteamTemp) + ",";
   json += "\"timer\":" + String(timerCount) + ",";
   json += "\"pumping\":" + String(timerStarted ? "true" : "false") + ",";
-  json += "\"heating\":" + String(heating ? "true" : "false") + ",";
-  json += "\"boost\":" + String(boost ? "true" : "false") + ",";
+  json += "\"heating\":" + String(currentHeating ? "true" : "false") + ",";
+  json += "\"boost\":" + String(currentBoost ? "true" : "false") + ",";
   json += "\"lowWater\":" + String(lowWaterDetected ? "true" : "false") + ",";
   json += "\"waterStage\":" + String(lowWaterAlertStage) + ",";
-  json += "\"mode\":\"" + String(mode) + "\",";
+  json += "\"mode\":\"" + String(currentMode) + "\",";
   json += "\"weatherTemp\":" + String(weatherTempF) + ",";
   json += "\"weatherLabel\":\"" + getWeatherLabel(weatherCode) + "\",";
-  json += "\"raw\":\"" + raw + "\",";
+  json += "\"raw\":\"" + lastValidFrame + "\",";
   json += "\"shots\":" + shotsJson + ",";
   json += "\"cfg\":{";
   json += "\"topic\":\"" + String(notifyCfg.topic) + "\",";
@@ -670,7 +662,7 @@ void getMachineInput() {
     serialUpdateMillis = millis();
     rc = mySerial.read();
 
-    if (rc == '\0') continue;
+    if (rc == '\0' || rc == '\r') continue;
 
     if (rc != endMarker) {
       receivedChars[ndx] = rc;
@@ -683,7 +675,8 @@ void getMachineInput() {
       ndx = 0;
 
       String raw = String(receivedChars);
-      char modeChar = raw.charAt(0);
+      raw.trim();
+      char modeChar = raw.length() > 0 ? raw.charAt(0) : '\0';
       if (raw.length() >= 24 && (modeChar == 'C' || modeChar == 'V' || modeChar == '+')) {
         lastSerialReceivedMillis = millis();
 
@@ -697,10 +690,17 @@ void getMachineInput() {
         int steamTemp = raw.substring(6, 9).toInt();
         int targetSteamTemp = raw.substring(10, 13).toInt();
         int hxTemp = raw.substring(14, 17).toInt();
+        bool boostState = (raw.substring(18, 22) != "0000");
         char heatingState = raw.charAt(23);
 
+        // Store complete frame values atomically so /api/status never sees a half-read line
+        lastValidFrame = raw;
+        currentMode = modeChar;
         currentHxTemp = hxTemp;
         currentSteamTemp = steamTemp;
+        currentTargetSteamTemp = targetSteamTemp;
+        currentBoost = boostState;
+        currentHeating = (heatingState == '1');
 
         // 1. Warm-up Ready Notification
         if (!readyAlertSent && hxTemp >= notifyCfg.readyTempC && hxTemp < 130) {
@@ -745,6 +745,11 @@ void getMachineInput() {
     lastLowWaterAlertMillis = 0;
     currentHxTemp = 0;
     currentSteamTemp = 0;
+    currentTargetSteamTemp = 0;
+    currentHeating = false;
+    currentBoost = false;
+    currentMode = '-';
+    lastValidFrame = "";
     memset(receivedChars, 0, numChars);
     if (!timerStarted) {
       displayOn = false;
@@ -896,56 +901,42 @@ void updateDisplay() {
       display.setCursor(display.width() / 2 - 1 + 17, 22);
       display.print(getTimer());
 
-      if (receivedChars[0]) {
+      if (lastValidFrame.length() >= 24) {
         display.setTextSize(2);
         display.setCursor(1, 1);
-        if (String(receivedChars[0]) == "C") {
+        if (currentMode == 'C') {
           display.print("C");
-        } else if (String(receivedChars[0]) == "V") {
+        } else if (currentMode == 'V') {
           display.print("S");
         } else {
           display.print("+");
         }
-      }
 
-      if (String(receivedChars).substring(18, 22) == "0000") {
-        if (String(receivedChars[23]) == "1") {
-          display.fillCircle(45, 7, 6, SSD1306_WHITE);
+        if (!currentBoost) {
+          if (currentHeating) {
+            display.fillCircle(45, 7, 6, SSD1306_WHITE);
+          } else {
+            display.drawCircle(45, 7, 6, SSD1306_WHITE);
+          }
+        } else {
+          if (currentHeating) {
+            display.fillRect(39, 1, 12, 12, SSD1306_WHITE);
+          } else {
+            display.drawRect(39, 1, 12, 12, SSD1306_WHITE);
+          }
         }
-        if (String(receivedChars[23]) == "0") {
-          display.drawCircle(45, 7, 6, SSD1306_WHITE);
-        }
-      } else {
-        if (String(receivedChars[23]) == "1") {
-          display.fillRect(39, 1, 12, 12, SSD1306_WHITE);
-        }
-        if (String(receivedChars[23]) == "0") {
-          display.drawRect(39, 1, 12, 12, SSD1306_WHITE);
-        }
-      }
 
-      if (receivedChars[14] && receivedChars[15] && receivedChars[16]) {
         display.setTextSize(3);
         display.setCursor(1, 20);
-        if (String(receivedChars[14]) != "0") {
-          display.print(String(receivedChars[14]));
-        }
-        display.print(String(receivedChars[15]));
-        display.print(String(receivedChars[16]));
+        display.print(currentHxTemp);
         display.print((char)247);
-        if (String(receivedChars[14]) == "0") {
+        if (currentHxTemp < 100) {
           display.print("C");
         }
-      }
 
-      if (receivedChars[6] && receivedChars[7] && receivedChars[8]) {
         display.setTextSize(2);
         display.setCursor(1, 48);
-        if (String(receivedChars[6]) != "0") {
-          display.print(String(receivedChars[6]));
-        }
-        display.print(String(receivedChars[7]));
-        display.print(String(receivedChars[8]));
+        display.print(currentSteamTemp);
         display.print((char)247);
         display.print("C");
       }
