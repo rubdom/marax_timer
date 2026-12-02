@@ -25,8 +25,8 @@ const char* ssid     = "YOUR_WIFI_SSID";
 const char* password = "YOUR_WIFI_PASSWORD";
 const char* mdnsName = "marax";
 
-// Open-Meteo HTTPS API (San Antonio, TX - No API key needed)
-const char* WEATHER_URL = "https://api.open-meteo.com/v1/forecast?latitude=29.4241&longitude=-98.4936&current=temperature_2m,weather_code&temperature_unit=fahrenheit";
+// Open-Meteo HTTPS API with is_day flag (San Antonio, TX - No API key needed)
+const char* WEATHER_URL = "https://api.open-meteo.com/v1/forecast?latitude=29.4241&longitude=-98.4936&current=temperature_2m,weather_code,is_day&temperature_unit=fahrenheit";
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 SoftwareSerial mySerial(D5, D6);
@@ -55,10 +55,10 @@ void loadNotifyConfig() {
     notifyCfg.magic = CONFIG_MAGIC;
     strncpy(notifyCfg.topic, "DuoRube", sizeof(notifyCfg.topic) - 1);
     notifyCfg.topic[sizeof(notifyCfg.topic) - 1] = '\0';
-    notifyCfg.readyTempC = 93;
-    strncpy(notifyCfg.title, "MaraX Ready", sizeof(notifyCfg.title) - 1);
+    notifyCfg.readyTempC = 94;
+    strncpy(notifyCfg.title, "Coffee ready", sizeof(notifyCfg.title) - 1);
     notifyCfg.title[sizeof(notifyCfg.title) - 1] = '\0';
-    strncpy(notifyCfg.message, "Espresso machine is warmed up and ready to pull!", sizeof(notifyCfg.message) - 1);
+    strncpy(notifyCfg.message, "Warmed up", sizeof(notifyCfg.message) - 1);
     notifyCfg.message[sizeof(notifyCfg.message) - 1] = '\0';
     EEPROM.put(0, notifyCfg);
     EEPROM.commit();
@@ -117,7 +117,7 @@ unsigned long lastSerialReceivedMillis = 0;
 unsigned long machineOnlineMillis = 0;
 int pumpInValue = 0;
 
-// Cached Complete Telemetry Values (Prevents mid-frame race condition)
+// Cached Complete Telemetry Values
 int currentHxTemp = 0;
 int currentSteamTemp = 0;
 int currentTargetSteamTemp = 0;
@@ -132,7 +132,12 @@ static byte ndx = 0;
 char endMarker = '\n';
 char rc;
 
+// Debounced Ready Alert State (Prevents duplicate or false re-triggers)
 bool readyAlertSent = false;
+int readyConfirmFrames = 0;
+int coldConfirmFrames = 0;
+unsigned long lastReadyAlertMillis = 0;
+const unsigned long READY_ALERT_COOLDOWN_MS = 15UL * 60UL * 1000UL; // 15 min minimum between ready alerts
 
 // Escalated Out-of-Water State (3 stages: 0m, +3m, +6m)
 bool lowWaterDetected = false;
@@ -151,6 +156,7 @@ bool showWeatherSaver = false;
 // Weather State
 int weatherTempF = 0;
 int weatherCode = -1;
+int weatherIsDay = 1; // 1 = Day, 0 = Night
 unsigned long lastWeatherFetchMillis = 0;
 const unsigned long WEATHER_INTERVAL = 15UL * 60UL * 1000UL; // 15 minutes
 const unsigned long WEATHER_RETRY_INTERVAL = 30UL * 1000UL;  // 30 seconds if not yet loaded
@@ -231,6 +237,25 @@ const unsigned char PROGMEM icon_sun_32x32[] = {
   0x00, 0x01, 0x80, 0x00, 0x00, 0x01, 0x80, 0x00
 };
 
+const unsigned char PROGMEM icon_moon_32x32[] = {
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x07, 0xC0, 0x00, 0x00, 0x3F, 0x80, 0x00,
+  0x00, 0xFF, 0x00, 0x00, 0x01, 0xFE, 0x00, 0x00,
+  0x03, 0xFC, 0x00, 0x00, 0x07, 0xF8, 0x00, 0x00,
+  0x0F, 0xF0, 0x00, 0x00, 0x0F, 0xE0, 0x00, 0x00,
+  0x1F, 0xE0, 0x00, 0x00, 0x1F, 0xC0, 0x00, 0x00,
+  0x3F, 0xC0, 0x00, 0x00, 0x3F, 0xC0, 0x00, 0x00,
+  0x3F, 0xC0, 0x00, 0x00, 0x3F, 0xC0, 0x00, 0x00,
+  0x3F, 0xC0, 0x00, 0x00, 0x3F, 0xC0, 0x00, 0x00,
+  0x3F, 0xE0, 0x00, 0x00, 0x1F, 0xE0, 0x00, 0x30,
+  0x1F, 0xF0, 0x00, 0x78, 0x0F, 0xF8, 0x01, 0xF8,
+  0x0F, 0xFE, 0x07, 0xF0, 0x07, 0xFF, 0xFF, 0xF0,
+  0x03, 0xFF, 0xFF, 0xE0, 0x01, 0xFF, 0xFF, 0xC0,
+  0x00, 0xFF, 0xFF, 0x00, 0x00, 0x3F, 0xFC, 0x00,
+  0x00, 0x0F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
 const unsigned char PROGMEM icon_cloud_32x32[] = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -298,6 +323,13 @@ const unsigned char PROGMEM icon_sun_16x16[] = {
   0x10, 0x08, 0x21, 0x84, 0x01, 0x80, 0x01, 0x80
 };
 
+const unsigned char PROGMEM icon_moon_16x16[] = {
+  0x00, 0x00, 0x03, 0xC0, 0x0F, 0x00, 0x1E, 0x00,
+  0x3C, 0x00, 0x3C, 0x00, 0x78, 0x00, 0x78, 0x00,
+  0x78, 0x00, 0x7C, 0x00, 0x3E, 0x06, 0x3F, 0x1E,
+  0x1F, 0xFC, 0x0F, 0xF8, 0x03, 0xE0, 0x00, 0x00
+};
+
 const unsigned char PROGMEM icon_cloud_16x16[] = {
   0x00, 0x00, 0x00, 0x00, 0x03, 0x80, 0x0F, 0xE0,
   0x1F, 0xF0, 0x3F, 0xF8, 0x7F, 0xFC, 0xFF, 0xFE,
@@ -319,18 +351,18 @@ const unsigned char PROGMEM icon_storm_16x16[] = {
   0x0E, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
-const unsigned char* getWeatherBitmap32(int code) {
-  if (code < 0) return icon_sun_32x32;
-  if (code == 0 || code == 1) return icon_sun_32x32;
+const unsigned char* getWeatherBitmap32(int code, int isDay) {
+  if (code < 0) return (isDay == 0) ? icon_moon_32x32 : icon_sun_32x32;
+  if (code == 0 || code == 1) return (isDay == 0) ? icon_moon_32x32 : icon_sun_32x32;
   if (code == 2 || code == 3 || code == 45 || code == 48) return icon_cloud_32x32;
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return icon_rain_32x32;
   if (code >= 95) return icon_storm_32x32;
   return icon_cloud_32x32;
 }
 
-const unsigned char* getWeatherBitmap16(int code) {
-  if (code < 0) return icon_sun_16x16;
-  if (code == 0 || code == 1) return icon_sun_16x16;
+const unsigned char* getWeatherBitmap16(int code, int isDay) {
+  if (code < 0) return (isDay == 0) ? icon_moon_16x16 : icon_sun_16x16;
+  if (code == 0 || code == 1) return (isDay == 0) ? icon_moon_16x16 : icon_sun_16x16;
   if (code == 2 || code == 3 || code == 45 || code == 48) return icon_cloud_16x16;
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return icon_rain_16x16;
   if (code >= 95) return icon_storm_16x16;
@@ -339,12 +371,12 @@ const unsigned char* getWeatherBitmap16(int code) {
 
 String getWeatherLabel(int code) {
   if (code < 0) return "Sync";
-  if (code == 0 || code == 1) return "Sunny";
+  if (code == 0 || code == 1) return "Clear";
   if (code == 2 || code == 3) return "Cloudy";
   if (code == 45 || code == 48) return "Fog";
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
   if (code >= 95) return "Storm";
-  return "Fair";
+  return "Clear";
 }
 
 // ==========================================
@@ -391,6 +423,10 @@ void fetchWeather() {
         int cIdx = payload.indexOf("\"weather_code\":", curIdx);
         if (cIdx != -1) {
           weatherCode = payload.substring(cIdx + 15).toInt();
+        }
+        int dIdx = payload.indexOf("\"is_day\":", curIdx);
+        if (dIdx != -1) {
+          weatherIsDay = payload.substring(dIdx + 9).toInt();
         }
       }
     }
@@ -472,9 +508,10 @@ const char DASHBOARD_HTML[] PROGMEM =
   "function line(arr,col){if(arr.length<2)return;ctx.strokeStyle=col;ctx.lineWidth=2.5;ctx.beginPath();"
   "for(let i=0;i<arr.length;i++){const x=pL+(i/(maxPts-1))*plotW;const y=pT+plotH-((Math.max(20,Math.min(140,arr[i]))-20)/120)*plotH;i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);}ctx.stroke();}"
   "line(stmArr,'#38bdf8');line(hxArr,'#ff7b54');}"
+  "function formatAgo(m){if(m<1)return 'Just now';if(m<60)return m+'m ago';const h=Math.floor(m/60);const rm=m%60;return rm>0?(h+'h '+rm+'m ago'):(h+'h ago');}"
   "function renderShots(shots){const tb=document.getElementById('shotBody');"
   "if(!shots||shots.length===0){tb.innerHTML='<tr><td colspan=\"5\" style=\"color:var(--muted);\">No shots pulled since boot</td></tr>';return;}"
-  "let h='';for(let i=0;i<shots.length;i++){const s=shots[i];const ago=s.agoMin<1?'Just now':(s.agoMin+'m ago');"
+  "let h='';for(let i=0;i<shots.length;i++){const s=shots[i];const ago=formatAgo(s.agoMin);"
   "h+='<tr><td>'+(i+1)+'</td><td><strong>'+s.dur+'s</strong></td><td class=\"hx\">'+(s.hx>0?s.hx+String.fromCharCode(176)+'C':'--')+'</td><td class=\"steam\">'+(s.steam>0?s.steam+String.fromCharCode(176)+'C':'--')+'</td><td>'+ago+'</td></tr>';}"
   "tb.innerHTML=h;}"
   "async function poll(){try{const res=await fetch('/api/status');const d=await res.json();"
@@ -565,6 +602,8 @@ void handleNotifySave() {
   }
   saveNotifyConfig();
   readyAlertSent = false;
+  readyConfirmFrames = 0;
+  lastReadyAlertMillis = 0;
   server.send(200, "text/plain", "OK");
 }
 
@@ -678,6 +717,17 @@ void getMachineInput() {
       raw.trim();
       char modeChar = raw.length() > 0 ? raw.charAt(0) : '\0';
       if (raw.length() >= 24 && (modeChar == 'C' || modeChar == 'V' || modeChar == '+')) {
+        int steamTemp = raw.substring(6, 9).toInt();
+        int targetSteamTemp = raw.substring(10, 13).toInt();
+        int hxTemp = raw.substring(14, 17).toInt();
+        bool boostState = (raw.substring(18, 22) != "0000");
+        char heatingState = raw.charAt(23);
+
+        // Reject corrupted/glitch frames (such as HX reading 1C during a dropped serial byte)
+        if (hxTemp < 15 || hxTemp > 130 || steamTemp < 15 || steamTemp > 160) {
+          continue;
+        }
+
         lastSerialReceivedMillis = millis();
 
         if (!machineOnline) {
@@ -687,13 +737,7 @@ void getMachineInput() {
           timerDisplayOffMillis = millis();
         }
 
-        int steamTemp = raw.substring(6, 9).toInt();
-        int targetSteamTemp = raw.substring(10, 13).toInt();
-        int hxTemp = raw.substring(14, 17).toInt();
-        bool boostState = (raw.substring(18, 22) != "0000");
-        char heatingState = raw.charAt(23);
-
-        // Store complete frame values atomically so /api/status never sees a half-read line
+        // Store complete frame values atomically
         lastValidFrame = raw;
         currentMode = modeChar;
         currentHxTemp = hxTemp;
@@ -702,12 +746,32 @@ void getMachineInput() {
         currentBoost = boostState;
         currentHeating = (heatingState == '1');
 
-        // 1. Warm-up Ready Notification
-        if (!readyAlertSent && hxTemp >= notifyCfg.readyTempC && hxTemp < 130) {
-          readyAlertSent = true;
-          sendNtfyPush(String(notifyCfg.title), String(notifyCfg.message), hxTemp, false);
-        } else if (readyAlertSent && hxTemp < 70) {
-          readyAlertSent = false;
+        // 1. Debounced Single Warm-up Ready Notification
+        if (!readyAlertSent) {
+          if (hxTemp >= notifyCfg.readyTempC) {
+            readyConfirmFrames++;
+            // Require 3 consecutive valid frames >= target temp and enforce 15m cooldown
+            if (readyConfirmFrames >= 3 && (lastReadyAlertMillis == 0 || (millis() - lastReadyAlertMillis >= READY_ALERT_COOLDOWN_MS))) {
+              readyAlertSent = true;
+              readyConfirmFrames = 0;
+              coldConfirmFrames = 0;
+              lastReadyAlertMillis = millis();
+              sendNtfyPush(String(notifyCfg.title), String(notifyCfg.message), hxTemp, false);
+            }
+          } else {
+            readyConfirmFrames = 0;
+          }
+        } else {
+          // Only re-arm after machine truly cools down (<65C for 10 consecutive frames)
+          if (hxTemp < 65) {
+            coldConfirmFrames++;
+            if (coldConfirmFrames >= 10) {
+              readyAlertSent = false;
+              coldConfirmFrames = 0;
+            }
+          } else {
+            coldConfirmFrames = 0;
+          }
         }
 
         // 2. Escalated 3-Stage Out-of-Water Detection (0m, +3m, +6m)
@@ -743,6 +807,8 @@ void getMachineInput() {
     lowWaterDetected = false;
     lowWaterAlertStage = 0;
     lastLowWaterAlertMillis = 0;
+    readyConfirmFrames = 0;
+    coldConfirmFrames = 0;
     currentHxTemp = 0;
     currentSteamTemp = 0;
     currentTargetSteamTemp = 0;
@@ -847,7 +913,7 @@ void updateDisplay() {
       if (saverY <= 0) { saverY = 0; saverVY = -saverVY; }
       if (saverY >= 64 - boxH) { saverY = 64 - boxH; saverVY = -saverVY; }
 
-      display.drawBitmap(saverX, saverY, getWeatherBitmap32(weatherCode), 32, 32, SSD1306_WHITE);
+      display.drawBitmap(saverX, saverY, getWeatherBitmap32(weatherCode, weatherIsDay), 32, 32, SSD1306_WHITE);
       display.setTextSize(2);
       display.setCursor(saverX + 36, saverY + 2);
       display.print(weatherTempF);
@@ -890,7 +956,7 @@ void updateDisplay() {
         display.setCursor(82, 4);
         display.print("!WATER!");
       } else if (weatherCode >= 0) {
-        display.drawBitmap(79, 0, getWeatherBitmap16(weatherCode), 16, 16, SSD1306_WHITE);
+        display.drawBitmap(79, 0, getWeatherBitmap16(weatherCode, weatherIsDay), 16, 16, SSD1306_WHITE);
         display.setTextSize(1);
         display.setCursor(98, 4);
         display.print(weatherTempF);
