@@ -14,6 +14,7 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <EEPROM.h>
+#include <LittleFS.h>
 #include <Wire.h>
 #include <Timer.h>
 #include <SoftwareSerial.h>
@@ -72,30 +73,108 @@ void saveNotifyConfig() {
 }
 
 // ==========================================
-// LAST SHOT HISTORY RING BUFFER
+// PERSISTENT SHOT HISTORY (LittleFS)
 // ==========================================
 struct ShotRecord {
   int duration;
   int hxTemp;
   int steamTemp;
-  unsigned long recordedMillis;
+  unsigned long elapsedSec; // Total seconds elapsed since shot was pulled
 };
 
 const int MAX_SHOTS = 10;
+const int MIN_SHOT_SECONDS = 15; // Ignore brew head flushes under 15s
 ShotRecord shotHistory[MAX_SHOTS];
 int shotHistoryCount = 0;
+unsigned long lastShotAgeTickMillis = 0;
+bool fsReady = false;
+
+void saveShotsToFS() {
+  if (!fsReady) return;
+  File f = LittleFS.open("/shots.dat", "w");
+  if (f) {
+    f.write((uint8_t*)&shotHistoryCount, sizeof(shotHistoryCount));
+    f.write((uint8_t*)shotHistory, sizeof(shotHistory));
+    f.close();
+  }
+}
+
+void loadShotsFromFS() {
+  if (!LittleFS.begin()) {
+    fsReady = false;
+    return;
+  }
+  fsReady = true;
+  if (LittleFS.exists("/shots.dat")) {
+    File f = LittleFS.open("/shots.dat", "r");
+    if (f) {
+      int count = 0;
+      if (f.read((uint8_t*)&count, sizeof(count)) == sizeof(count)) {
+        if (count >= 0 && count <= MAX_SHOTS) {
+          f.read((uint8_t*)shotHistory, sizeof(shotHistory));
+          shotHistoryCount = count;
+        }
+      }
+      f.close();
+    }
+  }
+}
+
+void tickShotAges() {
+  unsigned long now = millis();
+  if (now - lastShotAgeTickMillis >= 1000UL) {
+    unsigned long deltaSec = (now - lastShotAgeTickMillis) / 1000UL;
+    lastShotAgeTickMillis += deltaSec * 1000UL;
+    for (int i = 0; i < shotHistoryCount; i++) {
+      shotHistory[i].elapsedSec += deltaSec;
+    }
+  }
+}
 
 void recordShot(int durationSec, int hxC, int steamC) {
-  if (durationSec < 5) return; // Ignore accidental 1-2s pump blips
+  if (durationSec < MIN_SHOT_SECONDS) return; // Ignore brew head flushes < 15s
+  tickShotAges();
   for (int i = MAX_SHOTS - 1; i > 0; i--) {
     shotHistory[i] = shotHistory[i - 1];
   }
   shotHistory[0].duration = durationSec;
   shotHistory[0].hxTemp = hxC;
   shotHistory[0].steamTemp = steamC;
-  shotHistory[0].recordedMillis = millis();
+  shotHistory[0].elapsedSec = 0;
   if (shotHistoryCount < MAX_SHOTS) {
     shotHistoryCount++;
+  }
+  saveShotsToFS();
+}
+
+// ==========================================
+// BACKGROUND TEMPERATURE HISTORY BUFFER
+// ==========================================
+struct TempPoint {
+  uint8_t hx;
+  uint8_t steam;
+};
+
+const int MAX_TEMP_POINTS = 120; // 120 points @ 15s interval = 30 mins of continuous history
+TempPoint tempHistory[MAX_TEMP_POINTS];
+int tempHistoryCount = 0;
+unsigned long lastTempSampleMillis = 0;
+const unsigned long TEMP_SAMPLE_INTERVAL_MS = 15UL * 1000UL;
+
+void recordTempSample(int hxC, int steamC) {
+  if (hxC <= 0 && steamC <= 0) return;
+  uint8_t h = (uint8_t)constrain(hxC, 0, 255);
+  uint8_t s = (uint8_t)constrain(steamC, 0, 255);
+  if (tempHistoryCount < MAX_TEMP_POINTS) {
+    tempHistory[tempHistoryCount].hx = h;
+    tempHistory[tempHistoryCount].steam = s;
+    tempHistoryCount++;
+  } else {
+    for (int i = 0; i < MAX_TEMP_POINTS - 1; i++) {
+      tempHistory[i] = tempHistory[i + 1];
+    }
+    tempHistory[MAX_TEMP_POINTS - 1].hx = h;
+    tempHistory[MAX_TEMP_POINTS - 1].steam = s;
   }
 }
 
@@ -468,6 +547,7 @@ const char DASHBOARD_HTML[] PROGMEM =
   ".btn-row{display:flex;gap:10px;margin-top:12px;align-items:center;}"
   "button{padding:8px 14px;border-radius:6px;border:none;font-weight:600;cursor:pointer;font-size:0.85rem;}"
   ".btn-primary{background:#238636;color:#fff;}.btn-sec{background:#21262d;color:var(--text);border:1px solid var(--border);}"
+  ".btn-sm{padding:4px 10px;font-size:0.75rem;}"
   "footer{display:flex;justify-content:space-between;font-size:0.8rem;color:var(--muted);}a{color:var(--steam);text-decoration:none;}"
   "</style></head><body>"
   "<header><h1>Lelit MaraX Monitor</h1><div class='badges'>"
@@ -484,9 +564,12 @@ const char DASHBOARD_HTML[] PROGMEM =
   "<span><i class='dot' style='background:var(--hx)'></i>HX Brew</span>"
   "<span><i class='dot' style='background:var(--steam)'></i>Steam</span></div></div>"
   "<canvas id='chart'></canvas></div>"
-  "<div class='panel'><div class='panel-head'><strong>Last Shot History</strong><span style='font-size:0.78rem;color:var(--muted);'>Recent pulls (&ge;5s)</span></div>"
+  "<div class='panel'><div class='panel-head'><strong>Last Shot History</strong>"
+  "<div style='display:flex;gap:8px;align-items:center;'>"
+  "<span style='font-size:0.78rem;color:var(--muted);'>Pulls &ge;15s</span>"
+  "<button class='btn-sec btn-sm' onclick='clearShots()'>Clear</button></div></div>"
   "<table><thead><tr><th>#</th><th>Duration</th><th>HX Temp</th><th>Steam Temp</th><th>When</th></tr></thead>"
-  "<tbody id='shotBody'><tr><td colspan='5' style='color:var(--muted);'>No shots pulled since boot</td></tr></tbody></table></div>"
+  "<tbody id='shotBody'><tr><td colspan='5' style='color:var(--muted);'>No shots logged yet</td></tr></tbody></table></div>"
   "<div class='panel'><div class='panel-head'><strong>ntfy Push Notifications (Ready &amp; Escalated Low Water)</strong></div>"
   "<div class='form-grid'>"
   "<div><label>ntfy Topic</label><input id='inTopic' type='text'></div>"
@@ -498,7 +581,7 @@ const char DASHBOARD_HTML[] PROGMEM =
   "<span id='saveStatus' style='font-size:0.8rem;color:#3fb950;'></span></div></div>"
   "<footer><span>Frame: <code id='rawFrame'>waiting...</code></span><a href='/update'>OTA Firmware Update &rarr;</a></footer>"
   "<script>"
-  "const maxPts=120,hxArr=[],stmArr=[];let cfgLoaded=false;"
+  "const maxPts=120;let hxArr=[],stmArr=[],cfgLoaded=false,histLoaded=false,lastSampleT=0;"
   "const canvas=document.getElementById('chart'),ctx=canvas.getContext('2d');"
   "function drawChart(){const dpr=window.devicePixelRatio||1,r=canvas.getBoundingClientRect();"
   "canvas.width=r.width*dpr;canvas.height=r.height*dpr;ctx.scale(dpr,dpr);"
@@ -510,7 +593,7 @@ const char DASHBOARD_HTML[] PROGMEM =
   "line(stmArr,'#38bdf8');line(hxArr,'#ff7b54');}"
   "function formatAgo(m){if(m<1)return 'Just now';if(m<60)return m+'m ago';const h=Math.floor(m/60);const rm=m%60;return rm>0?(h+'h '+rm+'m ago'):(h+'h ago');}"
   "function renderShots(shots){const tb=document.getElementById('shotBody');"
-  "if(!shots||shots.length===0){tb.innerHTML='<tr><td colspan=\"5\" style=\"color:var(--muted);\">No shots pulled since boot</td></tr>';return;}"
+  "if(!shots||shots.length===0){tb.innerHTML='<tr><td colspan=\"5\" style=\"color:var(--muted);\">No shots logged yet</td></tr>';return;}"
   "let h='';for(let i=0;i<shots.length;i++){const s=shots[i];const ago=formatAgo(s.agoMin);"
   "h+='<tr><td>'+(i+1)+'</td><td><strong>'+s.dur+'s</strong></td><td class=\"hx\">'+(s.hx>0?s.hx+String.fromCharCode(176)+'C':'--')+'</td><td class=\"steam\">'+(s.steam>0?s.steam+String.fromCharCode(176)+'C':'--')+'</td><td>'+ago+'</td></tr>';}"
   "tb.innerHTML=h;}"
@@ -530,8 +613,11 @@ const char DASHBOARD_HTML[] PROGMEM =
   "if(!cfgLoaded&&d.cfg){document.getElementById('inTopic').value=d.cfg.topic;document.getElementById('inTemp').value=d.cfg.readyTempC;"
   "document.getElementById('inTitle').value=d.cfg.title;document.getElementById('inMsg').value=d.cfg.message;"
   "document.getElementById('cfgReady').textContent=d.cfg.readyTempC;cfgLoaded=true;}"
-  "if(d.online&&(d.hx>0||d.steam>0)){hxArr.push(d.hx);stmArr.push(d.steam);if(hxArr.length>maxPts)hxArr.shift();if(stmArr.length>maxPts)stmArr.shift();drawChart();}"
+  "if(!histLoaded&&d.hist&&d.hist.length>0){hxArr=d.hist.map(p=>p[0]);stmArr=d.hist.map(p=>p[1]);histLoaded=true;drawChart();}"
+  "const now=Date.now();"
+  "if(d.online&&(d.hx>0||d.steam>0)&&(now-lastSampleT>=15000)){lastSampleT=now;hxArr.push(d.hx);stmArr.push(d.steam);if(hxArr.length>maxPts)hxArr.shift();if(stmArr.length>maxPts)stmArr.shift();drawChart();}"
   "}catch(e){}}"
+  "async function clearShots(){await fetch('/api/shots/clear',{method:'POST'});renderShots([]);}"
   "async function saveCfg(){const fd=new URLSearchParams();"
   "fd.append('topic',document.getElementById('inTopic').value);fd.append('readyTempC',document.getElementById('inTemp').value);"
   "fd.append('title',document.getElementById('inTitle').value);fd.append('message',document.getElementById('inMsg').value);"
@@ -547,16 +633,25 @@ void handleRoot() {
 }
 
 void handleStatus() {
+  tickShotAges();
+
   String shotsJson = "[";
   for (int i = 0; i < shotHistoryCount; i++) {
     if (i > 0) shotsJson += ",";
-    unsigned long agoMin = (millis() - shotHistory[i].recordedMillis) / 60000UL;
+    unsigned long agoMin = shotHistory[i].elapsedSec / 60UL;
     shotsJson += "{\"dur\":" + String(shotHistory[i].duration) + ",";
     shotsJson += "\"hx\":" + String(shotHistory[i].hxTemp) + ",";
     shotsJson += "\"steam\":" + String(shotHistory[i].steamTemp) + ",";
     shotsJson += "\"agoMin\":" + String(agoMin) + "}";
   }
   shotsJson += "]";
+
+  String histJson = "[";
+  for (int i = 0; i < tempHistoryCount; i++) {
+    if (i > 0) histJson += ",";
+    histJson += "[" + String(tempHistory[i].hx) + "," + String(tempHistory[i].steam) + "]";
+  }
+  histJson += "]";
 
   String json = "{";
   json += "\"online\":" + String(machineOnline ? "true" : "false") + ",";
@@ -573,6 +668,7 @@ void handleStatus() {
   json += "\"weatherTemp\":" + String(weatherTempF) + ",";
   json += "\"weatherLabel\":\"" + getWeatherLabel(weatherCode) + "\",";
   json += "\"raw\":\"" + lastValidFrame + "\",";
+  json += "\"hist\":" + histJson + ",";
   json += "\"shots\":" + shotsJson + ",";
   json += "\"cfg\":{";
   json += "\"topic\":\"" + String(notifyCfg.topic) + "\",";
@@ -582,6 +678,13 @@ void handleStatus() {
   json += "}}";
 
   server.send(200, "application/json", json);
+}
+
+void handleClearShots() {
+  shotHistoryCount = 0;
+  memset(shotHistory, 0, sizeof(shotHistory));
+  saveShotsToFS();
+  server.send(200, "text/plain", "OK");
 }
 
 void handleNotifySave() {
@@ -617,6 +720,8 @@ void setup() {
   Serial.begin(9600);
   mySerial.begin(9600);
   loadNotifyConfig();
+  loadShotsFromFS();
+  lastShotAgeTickMillis = millis();
 
   pinMode(PUMP_PIN, INPUT_PULLUP);
   pinMode(LED_BUILTIN, OUTPUT);
@@ -668,6 +773,7 @@ void setup() {
 
   server.on("/", handleRoot);
   server.on("/api/status", handleStatus);
+  server.on("/api/shots/clear", HTTP_POST, handleClearShots);
   server.on("/api/notify/save", HTTP_POST, handleNotifySave);
   server.on("/api/notify/test", HTTP_POST, handleNotifyTest);
   server.begin();
@@ -682,6 +788,7 @@ void setup() {
 // ================= MAIN LOOP ============================
 void loop() {
   t.update();
+  tickShotAges();
   if (WiFi.status() == WL_CONNECTED) {
     MDNS.update();
     server.handleClient();
@@ -745,6 +852,12 @@ void getMachineInput() {
         currentTargetSteamTemp = targetSteamTemp;
         currentBoost = boostState;
         currentHeating = (heatingState == '1');
+
+        // Record background temperature sample every 15 seconds for persistent graph
+        if (lastTempSampleMillis == 0 || (millis() - lastTempSampleMillis >= TEMP_SAMPLE_INTERVAL_MS)) {
+          lastTempSampleMillis = millis();
+          recordTempSample(hxTemp, steamTemp);
+        }
 
         // 1. Debounced Single Warm-up Ready Notification
         if (!readyAlertSent) {
@@ -888,8 +1001,8 @@ String getTimer() {
 void updateDisplay() {
   display.clearDisplay();
 
-  // Offline / Standby Screensaver: Alternates every 6s between 48x48 Cup & 32x32 Weather + Big Temp
-  if (!machineOnline && !timerStarted) {
+  // Screensaver: Runs when machine is offline OR after 60m idle sleep while machine is ON
+  if ((!machineOnline || !displayOn) && !timerStarted) {
     if (millis() - saverSwitchMillis > 6000) {
       saverSwitchMillis = millis();
       if (weatherCode >= 0) {
